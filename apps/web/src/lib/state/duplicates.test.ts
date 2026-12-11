@@ -5,7 +5,7 @@ import { findSuggestions } from './duplicates.svelte.ts';
 import { DAY_MS, type ReportDoc } from './reports.svelte.ts';
 import { DEFAULT_SETTINGS, settings } from './settings.svelte.ts';
 
-vi.mock('#lib/firebase.ts', () => ({ app: {}, auth: {}, db: {} }));
+vi.mock('#lib/api.ts', () => ({ api: vi.fn(), invalidate: vi.fn(), poll: vi.fn() }));
 
 const NOW = Date.UTC(2026, 10, 27);
 

@@ -1,0 +1,19 @@
+# Copy to .dev.vars for `pnpm --filter api dev` (wrangler dev). Never commit .dev.vars.
+
+# Turso database. For a local database: `turso dev --db-file local.db` and
+# TURSO_DATABASE_URL=http://127.0.0.1:8080 with no token.
+TURSO_DATABASE_URL=libsql://ayos-<org>.turso.io
+TURSO_AUTH_TOKEN=
+
+# Optional: password reset email through Resend.
+RESEND_API_KEY=
+EMAIL_FROM=
+
+# Optional: push notifications through Firebase Cloud Messaging (service account key fields).
+FCM_PROJECT_ID=
+FCM_CLIENT_EMAIL=
+FCM_PRIVATE_KEY=
+
+# Optional: photo similarity (services/embedder).
+EMBEDDING_URL=
+EMBEDDING_TOKEN=

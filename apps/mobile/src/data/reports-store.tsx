@@ -1,5 +1,3 @@
-import { FirebaseError } from 'firebase/app';
-import { GeoPoint, type DocumentData } from 'firebase/firestore';
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { Alert } from 'react-native';
 
@@ -18,9 +16,11 @@ import {
   watchReportsById,
   watchSimilarRadius,
   type Confirmation,
+  type ReportData,
   type ReportSnapshot,
-} from '../lib/firebase/reports';
-import { savePhotos, saveThumbnail } from '../lib/firebase/photos';
+} from '../lib/api/reports';
+import { isApiError } from '../lib/api/client';
+import { savePhotos, saveThumbnail } from '../lib/api/photos';
 import { metresBetween, useDevicePosition, type LatLng } from '../lib/location';
 import { useAuth } from './auth-store';
 import {
@@ -70,11 +70,11 @@ function distanceBetween(
     : mapDistance(a.map, b.map);
 }
 
-function toReport(id: string, data: DocumentData, mine: boolean, here: Here): Report {
-  const createdAt: Date = data.createdAt?.toDate?.() ?? new Date();
+function toReport(id: string, data: ReportData, mine: boolean, here: Here): Report {
+  const createdAt = new Date(typeof data.createdAt === 'number' ? data.createdAt : Date.now());
   const map = data.map ?? DEFAULT_MAP_SPOT;
   const location =
-    data.location instanceof GeoPoint
+    typeof data.location?.latitude === 'number' && typeof data.location?.longitude === 'number'
       ? { latitude: data.location.latitude, longitude: data.location.longitude }
       : undefined;
   return {
@@ -107,8 +107,8 @@ function toReport(id: string, data: DocumentData, mine: boolean, here: Here): Re
   };
 }
 
-function createdMs(data: DocumentData): number {
-  return data.createdAt?.toMillis?.() ?? Date.now();
+function createdMs(data: ReportData): number {
+  return typeof data.createdAt === 'number' ? data.createdAt : Date.now();
 }
 
 const PHOTO_UPLOAD_ERROR = 'Couldn’t save your photos';
@@ -128,7 +128,7 @@ function showWriteError(title: string) {
   };
 }
 
-/** Reports from Firestore (reports/{id}), kept live with onSnapshot. */
+/** Reports from the API, kept fresh by polling (lib/api/client.ts poll). */
 export function ReportsProvider({ children }: { children: ReactNode }) {
   const { user, signedIn, isGuest } = useAuth();
   // Where the user is, for "nearby" on the map and list (FR-08).
@@ -143,6 +143,11 @@ export function ReportsProvider({ children }: { children: ReactNode }) {
   // Reports this close to the draft pin, in the same category, count as "already reported?"
   // (FR-10): the same radius staff use for duplicates (settings/priority radiusMeters).
   const [similarRadius, setSimilarRadius] = useState(DEFAULT_SIMILAR_RADIUS_METRES);
+  // Reports this user just filed, shown straight away until the API's list has them, so the
+  // report screen can open on the new id.
+  const [optimistic, setOptimistic] = useState<{ uid: string; docs: ReportSnapshot[] } | null>(
+    null,
+  );
 
   useEffect(() => {
     if (!uid) return;
@@ -161,13 +166,16 @@ export function ReportsProvider({ children }: { children: ReactNode }) {
     // Guests can't file or join reports, so they have none of their own.
     if (!uid || isGuest) return;
     return watchJoinedReportIds(
-      uid,
       (ids) => setJoined({ uid, ids }),
       (error) => console.warn('[reports] Could not load your reports:', error.message),
     );
   }, [uid, isGuest]);
 
-  const joinedIds = joined && joined.uid === uid ? joined.ids : new Set<string>();
+  const pendingDocs = optimistic && optimistic.uid === uid ? optimistic.docs : [];
+  const joinedIds = new Set([
+    ...(joined && joined.uid === uid ? joined.ids : []),
+    ...pendingDocs.map((d) => d.id),
+  ]);
   // A string, so the listener below only restarts when the set of ids actually changes.
   const joinedKey = [...joinedIds].filter(Boolean).sort().join(',');
 
@@ -184,7 +192,9 @@ export function ReportsProvider({ children }: { children: ReactNode }) {
   const openDocs = loaded && loaded.uid === uid ? loaded.docs : [];
   const ownDocs = own && own.uid === uid ? own.docs : [];
   // A reopened or still-open report of yours is in both lists; keep one copy.
-  const docs = [...new Map([...openDocs, ...ownDocs].map((d) => [d.id, d])).values()];
+  const docs = [
+    ...new Map([...pendingDocs, ...openDocs, ...ownDocs].map((d) => [d.id, d])).values(),
+  ];
   // Newest first, like the old in-memory list.
   const reports = [...docs]
     .sort((a, b) => createdMs(b.data) - createdMs(a.data))
@@ -214,10 +224,7 @@ export function ReportsProvider({ children }: { children: ReactNode }) {
       const id = newReportId();
       if (!uid) return id;
       const now = new Date();
-      // The write shows up in the reports snapshot straight away (pending), so the
-      // report screen can open on it before the server confirms. Photos are saved once
-      // the server has the report, since the rules check that the user is its supporter.
-      createReport(id, uid, {
+      const fields = {
         title: `${categoryLabels[draft.category]} on ${draft.street}`,
         category: draft.category,
         street: draft.street,
@@ -229,20 +236,47 @@ export function ReportsProvider({ children }: { children: ReactNode }) {
         photoTone: colors.photo,
         map: draft.map,
         accuracy: draft.accuracy,
-        location: new GeoPoint(draft.location.latitude, draft.location.longitude),
+        location: { latitude: draft.location.latitude, longitude: draft.location.longitude },
         geohash: draft.geohash,
-        ...(differentFrom ? { similarHint: { reportId: differentFrom, choice: 'different' } } : {}),
-      })
+        ...(differentFrom
+          ? { similarHint: { reportId: differentFrom, choice: 'different' as const } }
+          : {}),
+      };
+      // Shown straight away, so the report screen can open on it before the server answers.
+      const pending: ReportSnapshot = {
+        id,
+        data: {
+          ...fields,
+          id,
+          reporterId: uid,
+          reportCount: 1,
+          status: 'received',
+          createdAt: now.getTime(),
+        },
+      };
+      const dropPending = () =>
+        setOptimistic((current) =>
+          current ? { ...current, docs: current.docs.filter((d) => d.id !== id) } : current,
+        );
+      setOptimistic((current) => ({
+        uid,
+        docs: [...(current && current.uid === uid ? current.docs : []), pending],
+      }));
+      // Photos are saved once the server has the report, since only its supporters may add them.
+      createReport(id, fields)
         // shortcut: photos live only in memory, so closing the app between the report reaching
         // the server and the upload finishing drops them silently; persist drafts if that bites.
         .then(async () => {
           const [first] = draft.photos;
           if (!first) return;
-          await Promise.all([savePhotos(id, uid, draft.photos), saveThumbnail(id, first)]).catch(
+          await Promise.all([savePhotos(id, draft.photos), saveThumbnail(id, first)]).catch(
             showPhotoError,
           );
         })
-        .catch(showWriteError('Couldn’t send your report'));
+        .catch((error) => {
+          dropPending();
+          showWriteError('Couldn’t send your report')(error);
+        });
       return id;
     },
     joinExisting: (id) => {
@@ -252,11 +286,9 @@ export function ReportsProvider({ children }: { children: ReactNode }) {
       // Already on the report (filed or joined): no second join, but the new photos still count.
       const addPhotosAsSupporter = async () => {
         try {
-          await savePhotos(id, uid, photos);
+          await savePhotos(id, photos);
         } catch (photoError) {
-          const denied =
-            photoError instanceof FirebaseError && photoError.code === 'permission-denied';
-          if (!denied) throw photoError;
+          if (!isApiError(photoError, 'permission-denied')) throw photoError;
           // Photos can't be replaced, so they already added some on an earlier join.
           Alert.alert(PHOTO_UPLOAD_ERROR, 'You’ve already added photos to this report.');
         }
@@ -264,14 +296,14 @@ export function ReportsProvider({ children }: { children: ReactNode }) {
       if (report.mine) {
         addPhotosAsSupporter().catch(showPhotoError);
       } else {
-        joinReport(id, uid)
+        joinReport(id)
           .then(
             async () => {
               // The report keeps the reporter's thumbnail; the joiner's photos still reach the LGU.
-              await savePhotos(id, uid, photos);
+              await savePhotos(id, photos);
             },
             async (error) => {
-              if (!(error instanceof FirebaseError && error.code === 'permission-denied')) {
+              if (!isApiError(error, 'permission-denied')) {
                 showWriteError('Couldn’t add your report')(error);
                 return;
               }
@@ -302,9 +334,9 @@ export function ReportsProvider({ children }: { children: ReactNode }) {
     },
     confirmIssue: (groupId, value) => {
       if (!uid || isGuest) return;
-      confirmIssue(groupId, uid, value).catch((error) => {
-        // The rules allow one answer per person; the screen hides the buttons once it loads.
-        if (error instanceof FirebaseError && error.code === 'permission-denied') {
+      confirmIssue(groupId, value).catch((error) => {
+        // The API allows one answer per person; the screen hides the buttons once it loads.
+        if (isApiError(error, 'permission-denied')) {
           Alert.alert('Already answered', 'You’ve already told the LGU about this issue.');
           return;
         }

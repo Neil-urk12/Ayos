@@ -4,13 +4,14 @@ Community issue reporting. Residents report local problems from the mobile app a
 
 ## Structure
 
-| Path          | What                                                    |
-| ------------- | ------------------------------------------------------- |
-| `apps/mobile` | Resident app: Expo + Expo Router (React Native)         |
-| `apps/web`    | Staff dashboard: SvelteKit                              |
-| `firebase`    | Firestore and Storage security rules, Firestore indexes |
+| Path                | What                                                              |
+| ------------------- | ----------------------------------------------------------------- |
+| `apps/mobile`       | Resident app: Expo + Expo Router (React Native)                   |
+| `apps/web`          | Staff dashboard: SvelteKit                                        |
+| `apps/api`          | Backend: Hono on Cloudflare Workers, Drizzle ORM, Turso (SQLite)  |
+| `services/embedder` | Optional photo embedding service for duplicate detection (Python) |
 
-Backend is Firebase (Auth, Firestore, Storage).
+Firebase is only used for push notifications (Firebase Cloud Messaging).
 
 ## Setup
 
@@ -18,28 +19,23 @@ Requires Node and pnpm.
 
 ```bash
 pnpm install
-cp apps/mobile/.env.example apps/mobile/.env.local   # fill in your Firebase web app config
+cp apps/api/.dev.vars.example apps/api/.dev.vars    # Turso database URL and token
+cp apps/mobile/.env.example apps/mobile/.env.local   # EXPO_PUBLIC_API_URL
+cp apps/web/.env.example apps/web/.env               # PUBLIC_API_URL
 ```
+
+See `apps/api/README.md` to create the database, run migrations and deploy.
 
 ## Scripts
 
 Run from the repo root:
 
 ```bash
+pnpm api         # start the API (wrangler dev, http://localhost:8787)
 pnpm mobile      # start the Expo dev server
 pnpm web         # start the SvelteKit dev server
+pnpm test:api    # API tests
+pnpm set-role <email> staff   # give an account LGU dashboard access
 pnpm lint        # lint all apps
 pnpm fmt         # format with oxfmt (fmt:check to verify)
 ```
-
-## Firebase
-
-Rules and indexes are configured in `firebase.json`. With the Firebase CLI:
-
-```bash
-firebase emulators:start                    # local Auth, Firestore, Storage + UI
-firebase deploy --only firestore,storage    # deploy rules and indexes
-```
-
-Deploy rules before releasing app builds that need them: a Firestore listener the old rules
-refuse stops for good (for example, the mobile app's `settings/priority` radius read).

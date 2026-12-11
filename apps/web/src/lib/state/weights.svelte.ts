@@ -1,6 +1,4 @@
-import { doc, setDoc } from 'firebase/firestore';
-
-import { db } from '#lib/firebase.ts';
+import { api, ApiError } from '#lib/api.ts';
 import { priorityScore } from './queue.svelte.ts';
 import { DEFAULT_SETTINGS, settings, type Settings } from './settings.svelte.ts';
 
@@ -103,32 +101,29 @@ class WeightsState {
 			);
 			return;
 		}
-		// Until Firestore answers, the form holds defaults; saving them would overwrite real values.
+		// Until the API answers, the form holds defaults; saving them would overwrite real values.
 		if (!settings.loaded || !this.isBalanced || this.saving) return;
 
 		this.saving = true;
 		try {
-			// merge keeps fields this page doesn't edit (distanceWeight, timeWeight).
-			await setDoc(
-				doc(db, 'settings', 'priority'),
-				{
-					weights: Object.fromEntries(this.factors.map((f) => [f.id, f.weight])),
-					criticalThreshold: this.criticalThreshold,
-					duplicates: {
-						threshold: this.duplicateScoreThreshold,
-						radiusMeters: this.clusterRadiusMeters,
-						windowDays: this.recurrenceWindowDays
-					}
-				},
-				{ merge: true }
-			);
+			// The API merges, keeping fields this page doesn't edit (distanceWeight, timeWeight).
+			const saved = await api<Record<string, unknown>>('PATCH', '/settings/priority', {
+				weights: Object.fromEntries(this.factors.map((f) => [f.id, f.weight])),
+				criticalThreshold: this.criticalThreshold,
+				duplicates: {
+					threshold: this.duplicateScoreThreshold,
+					radiusMeters: this.clusterRadiusMeters,
+					windowDays: this.recurrenceWindowDays
+				}
+			});
+			settings.set(saved);
 			this.notify(
 				`Saved priority weights (total ${this.totalWeight.toFixed(2)}) and triage thresholds.`
 			);
 		} catch (error) {
 			console.warn('[weights] Could not save settings:', error);
 			this.notify(
-				(error as { code?: string }).code === 'permission-denied'
+				error instanceof ApiError && error.code === 'permission-denied'
 					? 'Only LGU admins can change priority weights.'
 					: 'Couldn’t save the weights. Check your connection and try again.',
 				true

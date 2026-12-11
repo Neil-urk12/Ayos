@@ -11,7 +11,7 @@ import { colors, fonts, radius, type } from '../../constants/design';
 import { useAuth } from '../../data/auth-store';
 import { categoryLabels, othersCount, statusLabels, type Report } from '../../data/reports';
 import { useReports } from '../../data/reports-store';
-import { watchConfirmation, type Confirmation } from '../../lib/firebase/reports';
+import { watchConfirmation, type Confirmation } from '../../lib/api/reports';
 
 type StepState = 'done' | 'current' | 'pending';
 type Step = { title: string; detail: string; state: StepState };
@@ -171,7 +171,6 @@ function ConfirmCard({ report }: { report: Report }) {
     if (!uid) return;
     return watchConfirmation(
       groupId,
-      uid,
       (value) => setAnswer({ key: `${groupId}/${uid}`, value }),
       (error) => {
         console.warn('[report] Could not load your answer:', error.message);
