@@ -1,26 +1,14 @@
-import {
-	arrayUnion,
-	deleteField,
-	increment,
-	runTransaction,
-	serverTimestamp,
-	updateDoc,
-	writeBatch
-} from 'firebase/firestore';
-
-import { db } from '#lib/firebase.ts';
-import { staff } from './auth.svelte.ts';
+import { api, invalidate } from '#lib/api.ts';
 import {
 	categoryLabels,
 	DAY_MS,
 	formatDay,
 	formatDayTime,
 	manualCheckReason,
-	reportRef,
 	reports,
 	statusLabels,
-	suggestionRef,
 	type ReportDoc,
+	type ReportJson,
 	type StatusCode
 } from './reports.svelte.ts';
 import { csvCell, downloadCsv } from './report-list.svelte.ts';
@@ -38,7 +26,7 @@ export interface GroupReportItem {
 }
 
 export interface IssueGroup {
-	/** The group's lead report id (reports/{id}); merged reports point at it via mergedInto. */
+	/** The group's lead report id; merged reports point at it via mergedInto. */
 	id: string;
 	groupCode: string;
 	/** The resident's description of the problem; falls back to the generated title. */
@@ -119,7 +107,7 @@ function buildGroup(lead: ReportDoc, drafts: Record<string, string>, now: number
 	const safetyImpact = members.some((m) => m.danger) ? 'High' : 'Medium';
 	// reportCount on the lead already includes merged reports (added on merge).
 	const count = lead.reportCount;
-	// Residents of a merged report can reopen it themselves (the rules don't let them touch
+	// Residents of a merged report can reopen it themselves (the API doesn't let them touch
 	// the lead), so a resolved group with an unresolved member is open again.
 	const reopened = lead.status === 'resolved' && children.some((c) => c.status !== 'resolved');
 	const ageLabel = ageDays === 0 ? 'today' : `${ageDays} ${ageDays === 1 ? 'day' : 'days'} ago`;
@@ -177,6 +165,15 @@ function buildGroup(lead: ReportDoc, drafts: Record<string, string>, now: number
 function errorText(error: unknown) {
 	return error instanceof Error ? error.message : String(error);
 }
+
+/** A staff write: the API answers with the changed reports, shown before the next poll. */
+async function write(path: string, body?: unknown, method = 'POST') {
+	const result = await api<ReportJson | ReportJson[]>(method, path, body);
+	reports.apply(Array.isArray(result) ? result : [result]);
+	invalidate();
+}
+
+const group = (id: string) => `/staff/groups/${encodeURIComponent(id)}`;
 
 /** Queue status filter: 'OPEN' (the default) is every group still being worked on. */
 export type StatusFilter = 'OPEN' | 'ALL' | IssueStatus;
@@ -265,52 +262,22 @@ class QueueState {
 		this.selectedIssueId = null;
 	}
 
-	/** The lead report and every report merged into it. */
-	#members(issueId: string) {
-		const lead = reports.byId(issueId);
-		return lead ? [lead, ...reports.childrenOf(issueId)] : [];
-	}
-
-	/** Sets the status on the group and every merged report, so each resident sees it. */
+	/**
+	 * Sets the status on the group and every merged report, so each resident sees it. Leaving
+	 * Removed through the dropdown puts back the note from before the removal.
+	 */
 	async setStatus(issueId: string, label: IssueStatus) {
 		if (label === 'Removed') {
 			this.removingIssueId = issueId;
 			return;
 		}
-		const status = statusCodes[label];
 		const now = new Date();
-		const batch = writeBatch(db);
-		for (const member of this.#members(issueId)) {
-			const patch: Record<string, unknown> = { status };
-			// Leaving Removed through the dropdown: put back the note from before the removal (else
-			// residents get the removal reason as the update), then drop the saved state.
-			if (member.status === 'removed') {
-				Object.assign(patch, {
-					statusNote: member.preRemoval?.statusNote ?? deleteField(),
-					preRemoval: deleteField(),
-					removedBy: deleteField()
-				});
-			}
-			if (status !== 'received' && !member.verifiedAt) {
-				patch.verifiedAt = formatDayTime(now);
-				patch.verifiedAtTs = now;
-			}
-			if (status === 'resolved') {
-				// Resolving answers the residents' "Looks fixed" reports, so they're reviewed.
-				if (member.id === issueId) patch.fixReviewedCount = member.confirmFixed ?? 0;
-				patch.resolvedOn = formatDay(now);
-				patch.resolvedAtTs = now;
-				// The mobile app asks the reporter "LGU marked this fixed. Is it?"
-				patch.awaitingConfirmation = true;
-			} else {
-				patch.resolvedOn = deleteField();
-				patch.resolvedAtTs = deleteField();
-				patch.awaitingConfirmation = deleteField();
-			}
-			batch.update(reportRef(member.id), patch);
-		}
 		try {
-			await batch.commit();
+			// The mobile app shows these labels as-is, so they're in the LGU's local time.
+			await write(`${group(issueId)}/status`, {
+				status: statusCodes[label],
+				labels: { day: formatDay(now), dayTime: formatDayTime(now) }
+			});
 			this.feedback = `Status set to ${label} on ${issueId}.`;
 		} catch (error) {
 			this.feedback = `Couldn't update the status: ${errorText(error)}`;
@@ -321,7 +288,7 @@ class QueueState {
 		const severity = Number.parseInt(option, 10);
 		if (!Number.isInteger(severity)) return;
 		try {
-			await updateDoc(reportRef(issueId), { severity });
+			await write(`/staff/reports/${encodeURIComponent(issueId)}/severity`, { severity }, 'PATCH');
 		} catch (error) {
 			this.feedback = `Couldn't save the severity: ${errorText(error)}`;
 		}
@@ -331,59 +298,13 @@ class QueueState {
 		this.drafts[issueId] = text;
 	}
 
-	/** Splits a merged report back out into its own group. */
+	/**
+	 * Splits a merged report back out into its own group, with its own status from before the
+	 * merge. The API checks it's still merged, so a stale tab can't subtract its count twice.
+	 */
 	async unmergeReport(issueId: string, reportCode: string) {
 		try {
-			await runTransaction(db, async (tx) => {
-				// Read inside the transaction: another staff member or a stale tab may have unmerged
-				// it already, and subtracting its count twice would leave the group undercounted.
-				const snap = await tx.get(reportRef(reportCode));
-				const child = snap.data() as ReportDoc | undefined;
-				if (!child) throw new Error(`${reportCode} no longer exists.`);
-				if (child.mergedInto !== issueId)
-					throw new Error(`${reportCode} is no longer merged into ${issueId}.`);
-				const patch: Record<string, unknown> = {
-					mergedInto: deleteField(),
-					mergeScore: deleteField(),
-					mergedBy: deleteField(),
-					mergedAt: deleteField(),
-					// Don't suggest the same match again in duplicate review.
-					notDuplicateOf: arrayUnion(issueId)
-				};
-				// Put back the report's own status; the group's was copied over it on merge and kept
-				// in sync since. Reports merged before preMerge existed keep the group's values.
-				const pre = child.preMerge;
-				if (pre) {
-					Object.assign(patch, {
-						preMerge: deleteField(),
-						status: pre.status,
-						statusNote: pre.statusNote ?? deleteField(),
-						assignedTo: pre.assignedTo ?? deleteField(),
-						// Duplicate review never offers resolved reports, so these were never its own.
-						resolvedOn: deleteField(),
-						resolvedAtTs: deleteField(),
-						awaitingConfirmation: deleteField()
-					});
-					// If it was verified before the merge, verifiedAtTs is still its own; else both came later.
-					if (pre.verifiedAt) patch.verifiedAt = pre.verifiedAt;
-					else Object.assign(patch, { verifiedAt: deleteField(), verifiedAtTs: deleteField() });
-				}
-				tx.update(reportRef(reportCode), patch);
-				tx.update(reportRef(issueId), { reportCount: increment(-(child.reportCount ?? 1)) });
-				// Undoing a merge means the match was wrong; record that for the evaluation.
-				tx.set(
-					suggestionRef(reportCode, issueId),
-					{
-						reportId: reportCode,
-						candidateGroupId: issueId,
-						decision: 'rejected',
-						unmerged: true,
-						reviewedBy: staff.user?.uid ?? '',
-						reviewedAt: serverTimestamp()
-					},
-					{ merge: true }
-				);
-			});
+			await write(`${group(issueId)}/unmerge`, { reportId: reportCode });
 			this.feedback = `Unmerged ${reportCode} from ${issueId}.`;
 		} catch (error) {
 			this.feedback = `Couldn't unmerge ${reportCode}: ${errorText(error)}`;
@@ -401,22 +322,11 @@ class QueueState {
 			this.feedback = 'Give a reason for removing it; reporters will see it.';
 			return false;
 		}
-		const members = this.#members(issueId);
-		if (members.length === 0) return false;
-		const batch = writeBatch(db);
-		for (const member of members) {
-			if (member.status === 'removed') continue;
-			batch.update(reportRef(member.id), {
-				status: 'removed',
-				statusNote: note,
-				preRemoval: { status: member.status, statusNote: member.statusNote ?? null },
-				removedBy: staff.user?.uid ?? ''
-			});
-		}
+		const count = reports.childrenOf(issueId).length + 1;
 		try {
-			await batch.commit();
+			await write(`${group(issueId)}/remove`, { reason: note });
 			this.removingIssueId = null;
-			this.feedback = `Removed ${issueId}${members.length > 1 ? ` and its ${members.length - 1} merged reports` : ''}. It's off the queue now; restore it here or from All reports.`;
+			this.feedback = `Removed ${issueId}${count > 1 ? ` and its ${count - 1} merged reports` : ''}. It's off the queue now; restore it here or from All reports.`;
 			return true;
 		} catch (error) {
 			this.feedback = `Couldn't remove ${issueId}: ${errorText(error)}`;
@@ -426,19 +336,8 @@ class QueueState {
 
 	/** Undoes removeIssue: puts back each report's status and note from before the removal. */
 	async restoreIssue(issueId: string) {
-		const batch = writeBatch(db);
-		for (const member of this.#members(issueId)) {
-			if (member.status !== 'removed') continue;
-			const pre = member.preRemoval;
-			batch.update(reportRef(member.id), {
-				status: pre?.status ?? 'received',
-				statusNote: pre?.statusNote ?? deleteField(),
-				preRemoval: deleteField(),
-				removedBy: deleteField()
-			});
-		}
 		try {
-			await batch.commit();
+			await write(`${group(issueId)}/restore`);
 			this.feedback = `Restored ${issueId}.`;
 			return true;
 		} catch (error) {
@@ -452,10 +351,8 @@ class QueueState {
 	 * "Looks fixed" answers after this flag it again.
 	 */
 	async dismissLooksFixed(issueId: string) {
-		const lead = reports.byId(issueId);
-		if (!lead) return;
 		try {
-			await updateDoc(reportRef(issueId), { fixReviewedCount: lead.confirmFixed ?? 0 });
+			await write(`${group(issueId)}/dismiss-looks-fixed`);
 			this.feedback = `Kept ${issueId} open; the "Looks fixed" answers are marked as reviewed.`;
 		} catch (error) {
 			this.feedback = `Couldn't update ${issueId}: ${errorText(error)}`;
@@ -466,16 +363,10 @@ class QueueState {
 	async markPhotosChecked(issueId: string) {
 		const issue = this.items.find((i) => i.id === issueId);
 		if (!issue || issue.manualChecks.length === 0) return;
-		const batch = writeBatch(db);
-		for (const { id } of issue.manualChecks) {
-			batch.update(reportRef(id), {
-				'imageAnalysis.status': 'checked',
-				'imageAnalysis.checkedBy': staff.user?.uid ?? '',
-				'imageAnalysis.updatedAt': serverTimestamp()
-			});
-		}
 		try {
-			await batch.commit();
+			await write(`${group(issueId)}/photos-checked`, {
+				reportIds: issue.manualChecks.map((m) => m.id)
+			});
 			this.feedback = `Marked the photos on ${issueId} as checked.`;
 		} catch (error) {
 			this.feedback = `Couldn't mark the photos as checked: ${errorText(error)}`;
@@ -491,12 +382,8 @@ class QueueState {
 			this.feedback = 'Write an update before sending it.';
 			return;
 		}
-		const batch = writeBatch(db);
-		for (const member of this.#members(issueId)) {
-			batch.update(reportRef(member.id), { statusNote: note });
-		}
 		try {
-			await batch.commit();
+			await write(`${group(issueId)}/update`, { note });
 			delete this.drafts[issueId];
 			this.feedback = `Update sent to all ${issue.reports} reporters on ${issue.groupCode}.`;
 		} catch (error) {

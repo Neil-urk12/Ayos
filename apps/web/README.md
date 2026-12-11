@@ -1,14 +1,18 @@
 # Ayos staff dashboard
 
 SvelteKit app for LGU staff: the priority queue, duplicate review, and the priority weights
-page. Built as a static single-page app for Firebase Hosting (`build/`, see `firebase.json`).
-See the root `README.md` for the whole monorepo.
+page. Built as a static single-page app (`build/`) for any static host, such as Cloudflare
+Pages. It talks to the Ayos API (`apps/api`). See the root `README.md` for the whole monorepo.
 
 ## Setup
 
 ```sh
-cp .env.example .env   # Firebase web app config, same project as the mobile app
+cp .env.example .env   # PUBLIC_API_URL: the API's URL
 ```
+
+Add the dashboard's origin to `CORS_ORIGINS` on the API (`apps/api/wrangler.jsonc`).
+Staff accounts sign up like residents, then get access with
+`pnpm --filter api set-role <email> staff` (or `admin`).
 
 ## Scripts
 
@@ -19,14 +23,7 @@ pnpm dev         # dev server
 pnpm build       # static build into build/
 pnpm check       # svelte-check
 pnpm lint        # eslint
-pnpm set-staff   # grant or revoke staff access (scripts/set-staff.mjs)
-pnpm seed        # seed tips and settings/priority (scripts/seed.mjs)
+pnpm test        # vitest
 ```
 
-## Tests
-
-`src/**/*.test.ts` run against the Auth and Firestore emulators. From the repo root:
-
-```sh
-pnpm test:web
-```
+Data changes are checked by the API's tests (`pnpm --filter api test`).

@@ -1,14 +1,12 @@
-import { collection, onSnapshot, type Timestamp } from 'firebase/firestore';
 import { untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 
-import { db } from '#lib/firebase.ts';
+import { api, poll } from '#lib/api.ts';
 import { reports } from './reports.svelte.ts';
 
 /**
- * Report photos, read live from reports/{id}/photos/{uid}_{n}. The mobile app stores them
- * in Firestore as JPEG data URIs (apps/mobile/src/lib/firebase/photos.ts), not in Cloud
- * Storage, so an <img src> can use them directly.
+ * Report photos, from GET /reports/{id}/photos. The mobile app sends them as JPEG data URIs
+ * (apps/mobile/src/lib/api/photos.ts), so an <img src> can use them directly.
  */
 export interface ReportPhoto {
 	id: string;
@@ -18,7 +16,7 @@ export interface ReportPhoto {
 }
 
 interface Entry {
-	photos: ReportPhoto[] | null; // null while the first snapshot is loading
+	photos: ReportPhoto[] | null; // null while the first load is running
 	refs: number;
 	unsubscribe: () => void;
 }
@@ -48,19 +46,21 @@ class PhotosState {
 		}
 		const entry: Entry = { photos: null, refs: 1, unsubscribe: () => {} };
 		this.#entries.set(reportId, entry);
-		entry.unsubscribe = onSnapshot(
-			collection(db, 'reports', reportId, 'photos'),
-			(snap) => {
-				const photos = snap.docs
-					.map((d) => {
-						const data = d.data({ serverTimestamps: 'estimate' });
-						return {
-							id: d.id,
-							reportId,
-							src: typeof data.data === 'string' ? data.data : '',
-							createdAt: (data.createdAt as Timestamp | undefined)?.toMillis?.() ?? 0
-						};
-					})
+		// Photos only get added, and rarely; a slow poll is enough.
+		entry.unsubscribe = poll(
+			() =>
+				api<{ id: string; data: string; createdAt: number }[]>(
+					'GET',
+					`/reports/${encodeURIComponent(reportId)}/photos`
+				),
+			(rows) => {
+				const photos = rows
+					.map((d) => ({
+						id: d.id,
+						reportId,
+						src: typeof d.data === 'string' ? d.data : '',
+						createdAt: d.createdAt ?? 0
+					}))
 					.filter((p) => p.src.startsWith('data:image/'))
 					.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 				const current = this.#entries.get(reportId);
@@ -69,8 +69,10 @@ class PhotosState {
 			(error) => {
 				console.warn(`[photos] Could not load photos for ${reportId}:`, error);
 				const current = this.#entries.get(reportId);
-				if (current) this.#entries.set(reportId, { ...current, photos: [] });
-			}
+				if (current && current.photos === null)
+					this.#entries.set(reportId, { ...current, photos: [] });
+			},
+			120_000
 		);
 	}
 

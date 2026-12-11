@@ -23,7 +23,7 @@
 		{:else if !analytics.loaded}
 			<p class="live-note" role="status">Loading live reports…</p>
 		{:else}
-			<p class="live-note" role="status">Live from reports in Firestore</p>
+			<p class="live-note" role="status">Live from reports, refreshed every 20 seconds</p>
 		{/if}
 	</div>
 

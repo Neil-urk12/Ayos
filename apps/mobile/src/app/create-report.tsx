@@ -46,7 +46,7 @@ const MAX_PHOTOS = 3;
 const REQUIRED_FIELDS = ['photo', 'category', 'location', 'description'] as const;
 type RequiredField = (typeof REQUIRED_FIELDS)[number];
 
-// Photos are shrunk again before saving (lib/firebase/photos.ts), so full quality isn't needed.
+// Photos are shrunk again before saving (lib/api/photos.ts), so full quality isn't needed.
 const PICKER_OPTIONS: ImagePicker.ImagePickerOptions = {
   mediaTypes: ['images'],
   quality: 0.6,
@@ -133,7 +133,7 @@ export default function CreateReportScreen() {
     setFieldY((current) => (current[field] === y ? current : { ...current, [field]: y }));
   };
 
-  // firebase/firestore.rules refuses report writes from guests, so say so up front.
+  // The API refuses report writes from guests, so say so up front.
   if (isGuest) {
     return (
       <View style={styles.screen}>

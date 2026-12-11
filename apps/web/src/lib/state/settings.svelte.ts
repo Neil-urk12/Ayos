@@ -1,10 +1,8 @@
-import { doc, onSnapshot } from 'firebase/firestore';
-
-import { db } from '#lib/firebase.ts';
+import { api, poll } from '#lib/api.ts';
 
 /**
- * settings/priority in Firestore: priority weights and duplicate thresholds. Edited by an
- * LGU admin in the Firebase console until FR-21 has a screen; seeded by scripts/seed.mjs.
+ * settings/priority from the API: priority weights and duplicate thresholds. Edited by an LGU
+ * admin on the weights page; seeded by `pnpm --filter api seed`.
  * Any missing field falls back to these defaults (placeholders until agreed with the LGU).
  */
 export const DEFAULT_SETTINGS = {
@@ -21,7 +19,7 @@ export const DEFAULT_SETTINGS = {
 		/** How distance and time gap make up the combined score; should sum to 1. */
 		distanceWeight: 0.6,
 		timeWeight: 0.4,
-		/** Weight of photo similarity when the on_report_created function has compared photos. */
+		/** Weight of photo similarity when the API's photo check has compared photos. */
 		imageWeight: 0.4
 	}
 };
@@ -58,22 +56,26 @@ function merge(data: Record<string, unknown> | undefined): Settings {
 
 class SettingsState {
 	current = $state<Settings>(DEFAULT_SETTINGS);
-	/** True once Firestore has answered; until then `current` is only the defaults. */
+	/** True once the API has answered; until then `current` is only the defaults. */
 	loaded = $state(false);
 
-	/** Starts listening; returns a function that stops. Call once signed in as staff. */
+	/** Starts polling; returns a function that stops. Call once signed in as staff. */
 	start() {
-		return onSnapshot(
-			doc(db, 'settings', 'priority'),
-			(snap) => {
-				this.current = merge(snap.data());
-				this.loaded = true;
-			},
+		return poll(
+			() => api<Record<string, unknown>>('GET', '/settings/priority'),
+			(data) => this.set(data),
 			(error) => {
 				console.warn('[settings] Could not load settings; using defaults:', error);
-				this.current = DEFAULT_SETTINGS;
-			}
+				if (!this.loaded) this.current = DEFAULT_SETTINGS;
+			},
+			60_000
 		);
+	}
+
+	/** Shows settings the API returned (from a load or a save). */
+	set(data: Record<string, unknown> | undefined) {
+		this.current = merge(data);
+		this.loaded = true;
 	}
 }
 

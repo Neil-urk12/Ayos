@@ -44,7 +44,7 @@ export default function ProfileScreen() {
     {
       label: 'Member since',
       value: profile?.createdAt
-        ? profile.createdAt.toDate().toLocaleDateString('en-PH', { dateStyle: 'medium' })
+        ? new Date(profile.createdAt).toLocaleDateString('en-PH', { dateStyle: 'medium' })
         : '',
     },
   ];

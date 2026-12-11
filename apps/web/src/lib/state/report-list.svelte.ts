@@ -88,7 +88,7 @@ export function downloadCsv(filename: string, headers: string[], rows: (string |
 }
 
 class ReportListState {
-	/** Every report from the live Firestore store, newest first. */
+	/** Every report from the polled reports store, newest first. */
 	items = $derived.by(() => {
 		const now = reports.now;
 		const leads = new Set(reports.docs.flatMap((d) => (d.mergedInto ? [d.mergedInto] : [])));

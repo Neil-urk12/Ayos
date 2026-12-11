@@ -1,14 +1,14 @@
+import { API_URL } from './api/client';
+
 /**
- * Whether the app can reach Firebase right now. Firestore queues writes made offline and only
- * keeps them in memory, so a report sent offline would be lost if the app closed before the
- * connection came back. Checking first lets the report form say "No connection" and keep the
- * draft instead.
+ * Whether the app can reach the API right now. A report sent offline would fail after the form
+ * closed, so checking first lets the report form say "No connection" and keep the draft instead.
  *
- * Any HTTP answer from the Firestore host counts as online (its root returns 404); only a
- * network failure or no answer within `timeoutMs` counts as offline. No native module needed,
- * so it works in Expo Go, dev builds, the APK and on the web.
+ * Any HTTP answer from the API counts as online; only a network failure or no answer within
+ * `timeoutMs` counts as offline. No native module needed, so it works in Expo Go, dev builds,
+ * the APK and on the web.
  */
-const PROBE_URL = 'https://firestore.googleapis.com/';
+const PROBE_URL = `${API_URL}/`;
 
 export async function isOnline(timeoutMs = 5000): Promise<boolean> {
   const controller = new AbortController();

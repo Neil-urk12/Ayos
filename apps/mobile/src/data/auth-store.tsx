@@ -1,25 +1,16 @@
-import { FirebaseError } from 'firebase/app';
-import {
-  createUserWithEmailAndPassword,
-  deleteUser,
-  onAuthStateChanged,
-  sendPasswordResetEmail,
-  signInAnonymously,
-  signInWithEmailAndPassword,
-  signOut as firebaseSignOut,
-  updateProfile,
-  type User,
-} from 'firebase/auth';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 
-import { auth } from '../lib/firebase';
-import { lguAccountError } from '../lib/firebase/auth-errors';
+import { lguAccountError } from '../lib/api/auth-errors';
 import {
-  createUserProfile,
-  getUserRole,
-  watchUserProfile,
-  type UserProfile,
-} from '../lib/firebase/users';
+  ApiError,
+  isApiError,
+  loadToken,
+  setToken,
+  setUnauthenticatedHandler,
+} from '../lib/api/client';
+import * as accounts from '../lib/api/users';
+import type { SessionUser, UserProfile } from '../lib/api/users';
 import { registerForPushNotifications, unregisterPushToken } from '../lib/notifications';
 
 export type SignUpInput = {
@@ -30,19 +21,19 @@ export type SignUpInput = {
 };
 
 type AuthContextValue = {
-  user: User | null;
+  user: SessionUser | null;
   /**
    * Use this for route guards. Stays false for the whole sign-up, which ends signed
    * out, so the create-account screen stays in control of where the user goes next.
    */
   signedIn: boolean;
-  /** True when browsing as a guest (Firebase anonymous sign-in); guests have no profile. */
+  /** True when browsing as a guest; guests have no profile. */
   isGuest: boolean;
-  /** The users/{uid} Firestore document; null while loading or if it doesn't exist. */
+  /** The resident's profile; null while loading or for guests. */
   profile: UserProfile | null;
-  /** True once the profile request has answered for this user, even with no document or an error. */
+  /** True once the profile request has answered for this user, even with no profile or an error. */
   profileLoaded: boolean;
-  /** True until Firebase has restored (or ruled out) a saved session. */
+  /** True until a saved session has been restored (or ruled out). */
   initializing: boolean;
   signIn: (email: string, password: string) => Promise<void>;
   signInAsGuest: () => Promise<void>;
@@ -56,196 +47,164 @@ type AuthContextValue = {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-const PROFILE_SAVE_TIMEOUT_MS = 15_000;
 const PUSH_TOKEN_REMOVE_TIMEOUT_MS = 5_000;
+/** The last signed-in account and profile, so the app opens signed in while offline. */
+const CACHE_KEY = 'ayos.session-user';
 
-/** Rejects with a FirebaseError-like 'deadline-exceeded' code if `promise` takes too long. */
+/** Rejects with a 'deadline-exceeded' ApiError if `promise` takes too long. */
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new FirebaseError('deadline-exceeded', 'Saving the profile timed out.')),
-      ms,
-    );
+    timer = setTimeout(() => reject(new ApiError('deadline-exceeded', 'Timed out.')), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 type LguAccount = 'admin' | 'staff';
 
-/** 'admin' or 'staff' for an LGU role on users/{uid}, else null (a road user). */
+/** 'admin' or 'staff' for an LGU role, else null (a road user). */
 const lguRole = (role: string | null | undefined): LguAccount | null =>
   role === 'admin' ? 'admin' : role === 'staff' ? 'staff' : null;
 
-/**
- * LGU staff and admins work on the web dashboard only; the mobile app is for road users. Same
- * test as the dashboard and isStaff() / isAdmin() in firebase/firestore.rules: role 'admin' on
- * users/{uid} is an admin; role 'staff' or the `staff` custom claim is staff. Null for a road user.
- */
-async function lguAccountOf(user: User, forceRefresh: boolean): Promise<LguAccount | null> {
-  const role = lguRole(await getUserRole(user.uid));
-  if (role) return role;
-  const token = await user.getIdTokenResult(forceRefresh).catch(() => null);
-  return token?.claims.staff === true ? 'staff' : null;
-}
+type Cached = { user: SessionUser; profile: UserProfile | null };
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  // Tagged with the uid it was loaded for, so a stale profile is never shown for another user.
-  const [loadedProfile, setLoadedProfile] = useState<{
-    uid: string;
-    data: UserProfile | null;
-  } | null>(null);
-  const profileLoaded = user !== null && loadedProfile?.uid === user.uid;
-  const profile = profileLoaded ? loadedProfile.data : null;
+  const [session, setSession] = useState<Cached | null>(null);
+  const [profileLoaded, setProfileLoaded] = useState(false);
   const [initializing, setInitializing] = useState(true);
   const [signingUp, setSigningUp] = useState(false);
-  // True while signIn checks the account isn't staff, so the route guard waits.
-  const [checkingAccess, setCheckingAccess] = useState(false);
   const [accessNotice, setAccessNotice] = useState<string | null>(null);
+  const user = session?.user ?? null;
+  const profile = session?.profile ?? null;
 
-  useEffect(
-    () =>
-      onAuthStateChanged(auth, (next) => {
-        setUser(next);
-        setInitializing(false);
-      }),
-    [],
-  );
+  const clearSession = async () => {
+    setSession(null);
+    setProfileLoaded(false);
+    await setToken(null).catch(() => undefined);
+    await AsyncStorage.removeItem(CACHE_KEY).catch(() => undefined);
+  };
 
+  const saveSession = async (next: Cached) => {
+    setSession(next);
+    setProfileLoaded(true);
+    await AsyncStorage.setItem(CACHE_KEY, JSON.stringify(next)).catch(() => undefined);
+  };
+
+  // Restore the saved session: show the cached account straight away (works offline), then
+  // check it with the API. Only a 401 signs the user out; a network error keeps them in.
   useEffect(() => {
-    // Guests have no users/{uid} document, so there's nothing to watch.
-    if (!user || user.isAnonymous) return;
-    const uid = user.uid;
-    return watchUserProfile(
-      uid,
-      (data) => setLoadedProfile({ uid, data }),
-      (error) => {
-        console.warn('[auth] Could not load profile:', error.message);
-        setLoadedProfile({ uid, data: null });
-      },
-    );
-  }, [user]);
-
-  // A staff session restored from before this check existed, or an account made staff later:
-  // sign it out here too. signIn already checks new sign-ins.
-  const profileAccount = lguRole(profile?.role);
-  const staffProfile = profileAccount !== null;
-  useEffect(() => {
-    if (!user || user.isAnonymous || signingUp || checkingAccess) return;
     let cancelled = false;
-    (profileAccount ? Promise.resolve(profileAccount) : lguAccountOf(user, false)).then(
-      (account) => {
-        if (cancelled || !account || auth.currentUser !== user) return;
-        setAccessNotice(lguAccountError[account].message);
-        firebaseSignOut(auth).catch(() => undefined);
-      },
-    );
+    setUnauthenticatedHandler(() => {
+      void clearSession();
+    });
+    (async () => {
+      const token = await loadToken();
+      if (!token) return;
+      const cached = await AsyncStorage.getItem(CACHE_KEY)
+        .then((raw) => (raw ? (JSON.parse(raw) as Cached) : null))
+        .catch(() => null);
+      if (cached && !cancelled && !lguRole(cached.user.role)) setSession(cached);
+      try {
+        const fresh = await accounts.currentUser();
+        if (cancelled) return;
+        // A staff session from before this check existed, or an account made staff since:
+        // sign it out. signIn checks new sign-ins.
+        const lgu = lguRole(fresh.user.role);
+        if (lgu) {
+          setAccessNotice(lguAccountError[lgu].message);
+          await accounts.signOut().catch(() => undefined);
+          await clearSession();
+          return;
+        }
+        await saveSession(fresh);
+      } catch (error) {
+        if (!cancelled && !isApiError(error, 'unauthenticated')) setProfileLoaded(true);
+      }
+    })().finally(() => {
+      if (!cancelled) setInitializing(false);
+    });
     return () => {
       cancelled = true;
+      setUnauthenticatedHandler(undefined);
     };
-  }, [user, signingUp, checkingAccess, profileAccount]);
+  }, []);
 
-  // This phone's FCM token, saved on the signed-in user's profile so they get status updates.
-  const pushToken = useRef<{ uid: string; token: string } | null>(null);
-  const hasProfile = profile !== null;
+  // This phone's FCM token, saved for the signed-in resident so they get status updates.
+  const pushToken = useRef<string | null>(null);
+  const uid = user && !user.isAnonymous && !lguRole(user.role) ? user.uid : null;
   useEffect(() => {
-    // Needs the users/{uid} document to exist, so wait for the profile. Guests have none, and
-    // staff accounts are signed out (above), so they don't get resident notifications.
-    if (!user || user.isAnonymous || signingUp || !hasProfile || staffProfile) return;
-    const uid = user.uid;
+    // Guests have no profile, and staff accounts are signed out on restore.
+    if (!uid) return;
     let cancelled = false;
-    registerForPushNotifications(uid)
+    registerForPushNotifications()
       .then((token) => {
-        if (!cancelled && token) pushToken.current = { uid, token };
+        if (!cancelled && token) pushToken.current = token;
       })
       .catch((error) => console.warn('[auth] Could not turn on notifications:', error));
     return () => {
       cancelled = true;
     };
-  }, [user, signingUp, hasProfile, staffProfile]);
+  }, [uid]);
 
   const value: AuthContextValue = {
     user,
-    signedIn: user !== null && !signingUp && !checkingAccess,
+    signedIn: user !== null && !signingUp && !lguRole(user.role),
     isGuest: user?.isAnonymous ?? false,
     profile,
-    profileLoaded,
+    profileLoaded: user !== null && profileLoaded,
     initializing,
     signIn: async (email, password) => {
       setAccessNotice(null);
-      setCheckingAccess(true);
-      try {
-        const { user: signedInUser } = await signInWithEmailAndPassword(
-          auth,
-          email.trim(),
-          password,
-        );
-        // Force a token refresh so a staff claim granted since the last sign-in is seen.
-        const account = await lguAccountOf(signedInUser, true);
-        if (account) {
-          await firebaseSignOut(auth).catch(() => undefined);
-          const { code, message } = lguAccountError[account];
-          throw new FirebaseError(code, message);
-        }
-      } finally {
-        setCheckingAccess(false);
+      const next = await accounts.signIn(email.trim(), password);
+      // LGU staff and admins work on the web dashboard only; the mobile app is for road users.
+      const lgu = lguRole(next.user.role);
+      if (lgu) {
+        await setToken(next.token);
+        await accounts.signOut().catch(() => undefined);
+        await setToken(null);
+        const { code, message } = lguAccountError[lgu];
+        throw new ApiError(code, message);
       }
+      await setToken(next.token);
+      await saveSession({ user: next.user, profile: next.profile });
     },
     signInAsGuest: async () => {
-      await signInAnonymously(auth);
+      const next = await accounts.signInAsGuest();
+      await setToken(next.token);
+      await saveSession({ user: next.user, profile: null });
     },
     signUp: async ({ fullName, email, lgu, password }) => {
       setSigningUp(true);
       try {
-        const { user: created } = await createUserWithEmailAndPassword(
-          auth,
-          email.trim(),
+        // The account and its profile are created together. It doesn't sign in, so the user
+        // lands on the sign-in screen and logs in with the password they just chose.
+        await accounts.signUp({
+          fullName: fullName.trim(),
+          email: email.trim(),
+          lgu: lgu.trim(),
           password,
-        );
-        try {
-          // setDoc only resolves once the server confirms the write. If the Firestore
-          // database doesn't exist or the device is offline it never does, so give up
-          // after a while and show an error instead of leaving the button spinning.
-          await withTimeout(
-            createUserProfile({
-              uid: created.uid,
-              fullName: fullName.trim(),
-              email: created.email ?? email.trim(),
-              lgu: lgu.trim(),
-            }),
-            PROFILE_SAVE_TIMEOUT_MS,
-          );
-          await updateProfile(created, { displayName: fullName.trim() });
-        } catch (error) {
-          // Don't leave an auth account without its users/{uid} document; let them retry.
-          await deleteUser(created).catch(() => undefined);
-          throw error;
-        } finally {
-          // Firebase signs new accounts in automatically. Sign out so the user lands on
-          // the sign-in screen and logs in with the password they just chose.
-          await firebaseSignOut(auth).catch(() => undefined);
-        }
+        });
       } finally {
         setSigningUp(false);
       }
     },
     signOut: async () => {
-      // Stop notifications to this phone first: once signed out, the profile can't be written.
+      // Stop notifications to this phone first: once signed out, the token can't be removed.
       const saved = pushToken.current;
       pushToken.current = null;
-      // Offline, the write never resolves (it waits for the server), so don't block on it.
-      // shortcut: if it times out, the token stays on the profile and this phone keeps getting
-      // that user's notifications; prune it server-side if that matters.
+      // shortcut: offline, the token stays and this phone keeps getting that user's
+      // notifications until FCM or a later sign-in replaces it.
       if (saved) {
-        await withTimeout(
-          unregisterPushToken(saved.uid, saved.token),
-          PUSH_TOKEN_REMOVE_TIMEOUT_MS,
-        ).catch(() => undefined);
+        await withTimeout(unregisterPushToken(saved), PUSH_TOKEN_REMOVE_TIMEOUT_MS).catch(
+          () => undefined,
+        );
       }
-      await firebaseSignOut(auth);
+      await withTimeout(accounts.signOut(), PUSH_TOKEN_REMOVE_TIMEOUT_MS).catch(() => undefined);
+      await clearSession();
     },
-    resetPassword: (email) => sendPasswordResetEmail(auth, email.trim()),
+    resetPassword: async (email) => {
+      await accounts.sendPasswordReset(email.trim());
+    },
     accessNotice,
     clearAccessNotice: () => setAccessNotice(null),
   };

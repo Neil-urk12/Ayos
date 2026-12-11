@@ -6,7 +6,7 @@ import { Icon, isIconName, type IconName } from '../../components/ayos/icon';
 import { fonts, radius, type } from '../../constants/design';
 import defaultTipsJson from '../../data/default-tips.json';
 import { useTheme } from '../../data/theme-store';
-import { watchTips, type TipDoc } from '../../lib/firebase/tips';
+import { watchTips, type TipDoc } from '../../lib/api/tips';
 
 type UserType = 'motorists' | 'cyclists' | 'pedestrians';
 
@@ -18,7 +18,7 @@ type SafetyTip = {
   description: string;
 };
 
-/** Bundled copy of the tips; shown until Firestore answers, or if tips/ is empty or unreachable. */
+/** Bundled copy of the tips; shown until the API answers, or if tips/ is empty or unreachable. */
 const defaultTips = defaultTipsJson as TipDoc[];
 
 function toTip(doc: TipDoc): SafetyTip {
@@ -42,7 +42,7 @@ function groupTips(docs: TipDoc[]): Record<UserType, SafetyTip[]> {
   };
 }
 
-/** Tips from Firestore (tips/{tipId}), falling back to the bundled copy. */
+/** Tips from the API (GET /tips), falling back to the bundled copy. */
 function useTipsByGroup() {
   const [docs, setDocs] = useState<TipDoc[] | null>(null);
   useEffect(

@@ -18,7 +18,7 @@ import { TextField } from '../components/ayos/text-field';
 import { fonts, type } from '../constants/design';
 import { useAuth } from '../data/auth-store';
 import { useTheme } from '../data/theme-store';
-import { authErrorMessage } from '../lib/firebase/auth-errors';
+import { authErrorMessage } from '../lib/api/auth-errors';
 import {
   MIN_PASSWORD_LENGTH,
   validateEmail,

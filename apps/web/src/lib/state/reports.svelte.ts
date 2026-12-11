@@ -1,6 +1,4 @@
-import { collection, doc, onSnapshot, type DocumentData, type Timestamp } from 'firebase/firestore';
-
-import { db } from '#lib/firebase.ts';
+import { api, poll } from '#lib/api.ts';
 
 export type CategoryCode = 'road' | 'drainage' | 'streetlight' | 'sidewalk';
 /** 'removed': taken down by staff as invalid; the mobile app hides it from public views. */
@@ -22,7 +20,7 @@ export const statusLabels: Record<StatusCode, string> = {
 };
 
 /**
- * A reports/{id} document. Residents write the first block from the mobile app
+ * A report from the API. Residents write the first block from the mobile app
  * (apps/mobile/src/data/reports-store.tsx); staff write the rest from this dashboard.
  */
 export interface ReportDoc {
@@ -76,14 +74,14 @@ export interface ReportDoc {
 	notDuplicateOf?: string[];
 	/** A fixed group this report was flagged as a recurrence of. */
 	recurrenceOf?: string;
-	/** Photo similarity (0–1) to each nearby group, keyed by group id, from on_report_created. */
+	/** Photo similarity (0–1) to each nearby group, keyed by group id, from the API's photo check. */
 	imageScores?: Record<string, number>;
 	/** "Is it still there?" answers from residents (FR-11), counted on the group's lead. */
 	confirmStillThere?: number;
 	confirmFixed?: number;
 	/** confirmFixed when staff last reviewed the "Looks fixed" answers; newer ones flag it. */
 	fixReviewedCount?: number;
-	/** How on_report_created's photo check went; 'checked' once staff looked at it by eye. */
+	/** How the API's photo check went; 'checked' once staff looked at it by eye. */
 	imageAnalysis?: ImageAnalysis;
 }
 
@@ -96,7 +94,7 @@ export function mapDistance(a: { x: number; y: number }, b: { x: number; y: numb
 
 type LatLng = { latitude: number; longitude: number };
 
-/** Metres between two GPS points (haversine), same as the app and functions/scoring.py. */
+/** Metres between two GPS points (haversine), same as the app and apps/api/src/lib/geo.ts. */
 function gpsDistance(a: LatLng, b: LatLng) {
 	const rad = Math.PI / 180;
 	const h =
@@ -125,8 +123,8 @@ export interface ImageAnalysis {
 }
 
 /**
- * A check still 'pending' after this long timed out (the function's timeout is 120 s).
- * Must match ANALYSIS_TIMEOUT_SEC in functions/main.py.
+ * A check still 'pending' after this long never finished (the API runs it in the background,
+ * after answering the upload).
  */
 export const ANALYSIS_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -162,16 +160,14 @@ export function formatDayTime(date: Date) {
 	return `${formatDay(date)}, ${hours % 12 || 12}:${minutes} ${hours < 12 ? 'AM' : 'PM'}`;
 }
 
-export const reportRef = (id: string) => doc(db, 'reports', id);
-
-/** duplicateSuggestions/{reportId}_{groupId}: the staff decision on one suggested match. */
-export const suggestionRef = (reportId: string, groupId: string) =>
-	doc(db, 'duplicateSuggestions', `${reportId}_${groupId}`);
+/** A report as the API sends it: times are epoch ms, and unset fields are left out. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type ReportJson = Record<string, any>;
 
 const toDate = (value: unknown): Date | undefined =>
-	(value as Timestamp | undefined)?.toDate?.() ?? undefined;
+	typeof value === 'number' ? new Date(value) : undefined;
 
-function toReportDoc(id: string, data: DocumentData): ReportDoc {
+export function toReportDoc(id: string, data: ReportJson): ReportDoc {
 	return {
 		...(data as Omit<
 			ReportDoc,
@@ -187,6 +183,8 @@ function toReportDoc(id: string, data: DocumentData): ReportDoc {
 						longitude: data.location.longitude
 					}
 				: undefined,
+		// A plain snapshot value, replaced (never mutated) on the next poll.
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity
 		createdAt: toDate(data.createdAt) ?? new Date(),
 		verifiedAtTs: toDate(data.verifiedAtTs),
 		resolvedAtTs: toDate(data.resolvedAtTs),
@@ -199,7 +197,7 @@ function toReportDoc(id: string, data: DocumentData): ReportDoc {
 	};
 }
 
-/** Live copy of every report, shared by the queue and duplicate review. */
+/** Copy of every report, kept fresh by polling, shared by the queue and duplicate review. */
 class ReportsState {
 	docs = $state<ReportDoc[]>([]);
 	loaded = $state(false);
@@ -207,30 +205,34 @@ class ReportsState {
 	/** Ticks every minute, so time-based flags (a timed-out photo check) update on their own. */
 	now = $state(Date.now());
 
-	/** Starts listening; returns a function that stops. Call once signed in as staff. */
+	/** Starts polling; returns a function that stops. Call once signed in as staff. */
 	start() {
 		const tick = setInterval(() => (this.now = Date.now()), 60_000);
-		// shortcut: loads every report ever filed (thumbnails up to 60 KB each) on every tab; once
-		// opening the dashboard gets slow, listen to open reports plus the last 90 days and load
-		// older ones only on the All reports page.
-		const unsubscribe = onSnapshot(
-			collection(db, 'reports'),
-			(snap) => {
-				this.docs = snap.docs.map((d) =>
-					toReportDoc(d.id, d.data({ serverTimestamps: 'estimate' }))
-				);
+		// shortcut: reloads every report ever filed (thumbnails up to 60 KB each) on every poll; once
+		// that gets slow, add an updated-since query to the API and merge the changes here.
+		const stop = poll(
+			() => api<ReportJson[]>('GET', '/staff/reports'),
+			(rows) => {
+				this.docs = rows.map((d) => toReportDoc(String(d.id), d));
 				this.loaded = true;
 				this.error = null;
 			},
 			(error) => {
 				console.warn('[reports] Could not load reports:', error);
 				this.error = 'Couldn’t load reports. Check your connection and staff access.';
-			}
+			},
+			20_000
 		);
 		return () => {
 			clearInterval(tick);
-			unsubscribe();
+			stop();
 		};
+	}
+
+	/** Puts rows the API just returned from a write into the list, without waiting for a poll. */
+	apply(rows: ReportJson[]) {
+		const updated = new Map(rows.map((d) => [String(d.id), toReportDoc(String(d.id), d)]));
+		this.docs = this.docs.map((d) => updated.get(d.id) ?? d);
 	}
 
 	stop() {

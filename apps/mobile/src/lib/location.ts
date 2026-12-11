@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { DEFAULT_MAP_SPOT } from '../data/reports';
 
 /**
- * Device GPS (FR-04). Reports store the fix as a Firestore GeoPoint plus a geohash for nearby
+ * Device GPS (FR-04). Reports store the fix as latitude/longitude plus a geohash for nearby
  * queries, and keep `map` ({x, y} fractions) for the neighbourhood map drawing.
  */
 
@@ -144,7 +144,9 @@ export function useLocationPermission() {
       .then((result) => {
         if (cancelled) return;
         setCanAskAgain(result.canAskAgain);
-        setStatus(result.granted ? 'granted' : result.status === 'undetermined' ? 'undetermined' : 'denied');
+        setStatus(
+          result.granted ? 'granted' : result.status === 'undetermined' ? 'undetermined' : 'denied',
+        );
       })
       .catch(() => !cancelled && setStatus('denied'));
     // Granted elsewhere (New report asks too): stop showing the prompt here.

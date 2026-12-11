@@ -19,7 +19,7 @@ import { TextField } from '../components/ayos/text-field';
 import { fonts, radius, type } from '../constants/design';
 import { useAuth } from '../data/auth-store';
 import { useTheme } from '../data/theme-store';
-import { authErrorMessage } from '../lib/firebase/auth-errors';
+import { authErrorMessage } from '../lib/api/auth-errors';
 import { validateEmail } from '../lib/validation';
 
 type Language = 'en' | 'ceb';
@@ -93,7 +93,7 @@ function SignInScreen({
     }
   };
 
-  // Firebase anonymous sign-in; the route guard then moves the guest to the map.
+  // Guest sign-in; the route guard then moves the guest to the map.
   const continueAsGuest = async () => {
     if (busy) return;
     setErrors({});

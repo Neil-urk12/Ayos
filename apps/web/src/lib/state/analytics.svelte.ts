@@ -202,7 +202,7 @@ function compute(window: TimeWindow, allDocs: ReportDoc[], now: number): WindowD
 	};
 }
 
-/** Analytics computed live from the Firestore reports listener in reports.svelte.ts. */
+/** Analytics computed live from the polled reports in reports.svelte.ts. */
 class AnalyticsState {
 	window = $state<TimeWindow>('30d');
 	selectedCategory = $state<string>('ALL');

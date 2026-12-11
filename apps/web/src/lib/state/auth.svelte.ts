@@ -1,58 +1,41 @@
-import { FirebaseError } from 'firebase/app';
-import {
-	onAuthStateChanged,
-	signInWithEmailAndPassword,
-	signOut as firebaseSignOut,
-	type User
-} from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
-
-import { auth, db } from '#lib/firebase.ts';
+import { api, ApiError, getToken, setToken } from '#lib/api.ts';
 
 const NOT_STAFF =
 	'This account isn’t set up as LGU staff. Ask an administrator to grant staff access.';
 
 const messages: Record<string, string> = {
 	'auth/invalid-email': 'Enter a valid email address.',
+	'auth/missing-email': 'Enter your email address.',
 	'auth/missing-password': 'Enter your password.',
 	'auth/invalid-credential': 'Email or password is incorrect.',
-	'auth/wrong-password': 'Email or password is incorrect.',
-	'auth/user-not-found': 'Email or password is incorrect.',
 	'auth/user-disabled': 'This account has been disabled.',
 	'auth/too-many-requests': 'Too many attempts. Wait a few minutes and try again.',
-	'auth/network-request-failed': 'No internet connection. Check your connection and try again.'
+	unavailable: 'No internet connection. Check your connection and try again.'
 };
 
 export function authErrorMessage(error: unknown): string {
-	if (error instanceof FirebaseError && messages[error.code]) return messages[error.code];
+	if (error instanceof ApiError && messages[error.code]) return messages[error.code];
 	if (error instanceof Error && error.message === NOT_STAFF) return NOT_STAFF;
 	return 'Something went wrong. Please try again.';
 }
 
-/**
- * Staff: the `staff` custom claim (scripts/set-staff.mjs), or role 'staff' / 'admin' on
- * users/{uid} set in the Firebase console. Admin: role 'admin'. Mirrors isStaff() and
- * isAdmin() in firestore.rules.
- */
-async function accessOf(user: User, forceRefresh = false) {
-	const token = await user.getIdTokenResult(forceRefresh).catch(() => null);
-	const profile = await getDoc(doc(db, 'users', user.uid)).catch(() => null);
-	const role = profile?.exists() ? profile.data().role : undefined;
-	return {
-		staff: token?.claims.staff === true || role === 'staff' || role === 'admin',
-		admin: role === 'admin'
-	};
+export interface StaffUser {
+	uid: string;
+	email: string | null;
+	displayName: string | null;
+	role: 'resident' | 'staff' | 'admin';
 }
 
 /**
- * Staff session; see accessOf for who counts as staff and admin.
+ * Staff session. Staff: role 'staff' or 'admin' on the account (set with
+ * `pnpm --filter api set-role`). Admin: role 'admin'. The API checks the same.
  */
 class StaffAuth {
-	user = $state<User | null>(null);
-	isStaff = $state(false);
+	user = $state<StaffUser | null>(null);
+	isStaff = $derived(this.user?.role === 'staff' || this.user?.role === 'admin');
 	/** LGU admin: may edit priority weights. */
-	isAdmin = $state(false);
-	/** False until Firebase has restored (or ruled out) a saved session. */
+	isAdmin = $derived(this.user?.role === 'admin');
+	/** False until a saved session has been restored (or ruled out). */
 	ready = $state(false);
 
 	signedIn = $derived(this.user !== null && this.isStaff);
@@ -63,31 +46,41 @@ class StaffAuth {
 	init() {
 		if (this.#started) return;
 		this.#started = true;
-		onAuthStateChanged(auth, async (next) => {
-			const access = next ? await accessOf(next) : { staff: false, admin: false };
-			// A later auth change (e.g. sign-out) already ran; don't overwrite it with this one.
-			if (auth.currentUser !== next) return;
-			this.user = next;
-			this.isStaff = access.staff;
-			this.isAdmin = access.admin;
+		if (!getToken()) {
 			this.ready = true;
-		});
+			return;
+		}
+		api<{ user: StaffUser }>('GET', '/auth/me')
+			.then(({ user }) => {
+				this.user = user;
+			})
+			.catch((error) => {
+				if (error instanceof ApiError && error.code === 'unauthenticated') setToken(null);
+				else console.warn('[auth] Could not restore the session:', error);
+			})
+			.finally(() => {
+				this.ready = true;
+			});
 	}
 
 	async signIn(email: string, password: string) {
-		const { user } = await signInWithEmailAndPassword(auth, email.trim(), password);
-		// Force a refresh so a claim granted after the last sign-in is picked up.
-		const access = await accessOf(user, true);
-		if (!access.staff) {
-			await firebaseSignOut(auth);
+		const { token, user } = await api<{ token: string; user: StaffUser }>('POST', '/auth/login', {
+			email: email.trim(),
+			password
+		});
+		if (user.role !== 'staff' && user.role !== 'admin') {
+			setToken(token);
+			await this.signOut();
 			throw new Error(NOT_STAFF);
 		}
-		this.isStaff = true;
-		this.isAdmin = access.admin;
+		setToken(token);
+		this.user = user;
 	}
 
-	signOut() {
-		return firebaseSignOut(auth);
+	async signOut() {
+		await api('POST', '/auth/logout').catch(() => undefined);
+		setToken(null);
+		this.user = null;
 	}
 }
 

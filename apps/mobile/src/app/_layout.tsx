@@ -42,7 +42,7 @@ function RootNavigator() {
     SpaceGrotesk_700Bold,
   });
 
-  // Keep the splash up until fonts load and Firebase has restored any saved session,
+  // Keep the splash up until fonts load and any saved session is restored,
   // so signed-in users don't see the sign-in screen flash first.
   const ready = (loaded || error) && !initializing;
 

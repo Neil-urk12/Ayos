@@ -1,6 +1,9 @@
 packages:
   - apps/*
-  - firebase
 allowBuilds:
+  # firebase-admin, only for apps/api/scripts/import-firestore.mjs
   '@firebase/util': false
   protobufjs: false
+  # wrangler and drizzle-kit
+  esbuild: true
+  workerd: true
